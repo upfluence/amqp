@@ -7,7 +7,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/upfluence/errors v0.2.19
 	github.com/upfluence/log v0.0.9
-	github.com/upfluence/pkg/v2 v2.1.6
+	github.com/upfluence/pkg/v2 v2.3.0
 	github.com/upfluence/tracing v0.0.5
 )
 

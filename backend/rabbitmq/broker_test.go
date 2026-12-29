@@ -3,11 +3,18 @@ package rabbitmq_test
 import (
 	"context"
 	"fmt"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
+	"github.com/upfluence/tracing/tracingtest"
 
 	"github.com/upfluence/amqp"
 	"github.com/upfluence/amqp/amqptest"
@@ -210,4 +217,117 @@ func TestBrokerCloseWithOpenConsumer(t *testing.T) {
 		_, err = broker.Consume(ctx, queueName, amqp.ConsumeOptions{})
 		assert.Error(t, err, "Consume succeeded on a closed broker")
 	})
+}
+
+const password = "s3cret"
+
+// closedPort returns a local port nothing listens to.
+func closedPort(t *testing.T) int {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func TestWithTracer(t *testing.T) {
+	port := closedPort(t)
+
+	for _, tt := range []struct {
+		name    string
+		haveURI string
+
+		assertErr errtest.ErrorAssertion
+
+		// The attributes of the spans, by name.
+		want map[string][]record.Attribute
+	}{
+		{
+			name:    "server down",
+			haveURI: fmt.Sprintf("amqp://foo:%s@127.0.0.1:%d/", password, port),
+			assertErr: errtest.ErrorAssertionFunc(
+				func(t testing.TB, err error) {
+					assert.ErrorIs(t, err, syscall.ECONNREFUSED)
+				},
+			),
+			want: map[string][]record.Attribute{
+				"pool.get": {
+					record.Int("pool.size", 2048),
+					record.Int("pool.idle", 0),
+					record.Int("pool.checked_out", 0),
+					record.Int("pool.get.stale", 0),
+				},
+				"pool.open": nil,
+				"limiter.allow": {
+					record.Int("limiter.n", 0),
+					record.Bool("limiter.no_wait", false),
+					record.Bool("limiter.allowed", true),
+				},
+				"amqp.connect": {
+					record.String("messaging.system", "rabbitmq"),
+					record.String("server.address", "127.0.0.1"),
+					record.Int("server.port", port),
+				},
+			},
+		},
+		{
+			name:    "invalid URI",
+			haveURI: "amqp://foo:" + password + "/@127.0.0.1/",
+			assertErr: errtest.ErrorAssertionFunc(
+				func(t testing.TB, err error) {
+					require.ErrorIs(t, err, rabbitmq.ErrInvalidURI)
+					assert.NotContains(t, err.Error(), password)
+				},
+			),
+			want: map[string][]record.Attribute{
+				"pool.get": {
+					record.Int("pool.size", 2048),
+					record.Int("pool.idle", 0),
+					record.Int("pool.checked_out", 0),
+					record.Int("pool.get.stale", 0),
+				},
+				"pool.open": nil,
+				"limiter.allow": {
+					record.Int("limiter.n", 0),
+					record.Bool("limiter.no_wait", false),
+					record.Bool("limiter.allowed", true),
+				},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				c = tracingtest.NewCollector()
+				b = rabbitmq.NewBroker(
+					tt.haveURI,
+					rabbitmq.WithTracer(
+						tracing.NewTracer(tracing.WithCollector(c)),
+					),
+				)
+				ctx = tracing.ContextWithRemoteSpanContext(
+					t.Context(),
+					record.SpanContext{
+						TraceID:    tracingtest.TraceID(42),
+						SpanID:     tracingtest.SpanID(42),
+						TraceFlags: record.FlagsSampled,
+					},
+				)
+				got = make(map[string][]record.Attribute)
+			)
+
+			err := b.DeclareQueue(ctx, "orders", amqp.DeclareQueueOptions{})
+
+			tt.assertErr.Assert(t, errors.Combine(err, b.Close()))
+
+			for _, s := range c.Spans() {
+				got[s.Name] = s.Attributes
+			}
+
+			assert.Equal(t, tt.want, got)
+			assert.NotContains(t, fmt.Sprintf("%+v", c.Spans()), password)
+		})
+	}
 }

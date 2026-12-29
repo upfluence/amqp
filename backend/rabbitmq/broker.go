@@ -8,6 +8,7 @@ import (
 	"context"
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -19,10 +20,23 @@ import (
 	"github.com/upfluence/pkg/v2/iopool"
 	"github.com/upfluence/pkg/v2/limiter"
 	"github.com/upfluence/pkg/v2/limiter/rate"
+	limitertracing "github.com/upfluence/pkg/v2/limiter/tracing"
 	"github.com/upfluence/pkg/v2/log"
 	"github.com/upfluence/pkg/v2/syncutil"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
 
 	"github.com/upfluence/amqp"
+)
+
+const (
+	connectSpanName = "amqp.connect"
+
+	attrSystem        = "messaging.system"
+	attrServerAddress = "server.address"
+	attrServerPort    = "server.port"
+
+	systemName = "rabbitmq"
 )
 
 type options struct {
@@ -30,6 +44,7 @@ type options struct {
 
 	limiter limiter.Limiter
 	dialer  *net.Dialer
+	tracer  tracing.Tracer
 
 	configOptions []func(*ramqp.Config)
 }
@@ -60,6 +75,15 @@ func WithProperties(props map[string]any) Option {
 	}
 }
 
+// WithTracer traces, with t, what an operation waits for before it runs: a
+// channel from the pool (pool.get), its creation (pool.open), the rate limiter
+// of the connections (limiter.allow) and the connection to the server
+// (amqp.connect). The spans are only created when the context of the operation
+// carries one.
+func WithTracer(t tracing.Tracer) Option {
+	return func(o *options) { o.tracer = t }
+}
+
 // BrokerStats contains statistics about the broker's connection and channel usage.
 type BrokerStats struct {
 	// ConnectionOpened indicates whether the connection to the AMQP server is currently open.
@@ -84,6 +108,7 @@ type Broker struct {
 
 	limiter limiter.Limiter
 	dialer  *net.Dialer
+	tracer  tracing.Tracer
 
 	// consumers holds the open consumers, closed by Close: each one holds a
 	// channel, and the channel pool waits for every channel to be released
@@ -97,6 +122,10 @@ type Broker struct {
 
 // ErrBrokerClosed is returned when a consumer is started on a closed broker.
 var ErrBrokerClosed = errors.New("broker is closed")
+
+// ErrInvalidURI is returned when the URI of the broker can not be parsed. It
+// does not hold the reason, which quotes the URI and its password.
+var ErrInvalidURI = errors.New("invalid AMQP URI")
 
 var consumerSeq atomic.Uint64
 
@@ -125,15 +154,23 @@ func NewBroker(uri string, opts ...Option) *Broker {
 		opt(&o)
 	}
 
+	if o.tracer == nil {
+		o.tracer = tracing.NoopTracer
+	}
+
 	b := Broker{
 		uri:       uri,
 		cfg:       o.amqpConfig(),
-		limiter:   o.limiter,
+		limiter:   limitertracing.WrapLimiter(o.limiter, o.tracer),
 		dialer:    o.dialer,
+		tracer:    o.tracer,
 		consumers: make(map[*consumer]struct{}),
 	}
 
-	b.channelPool = iopool.NewPool(b.buildChannel, o.channelPoolOptions...)
+	b.channelPool = iopool.NewPool(
+		b.buildChannel,
+		append(o.channelPoolOptions, iopool.WithTracer(o.tracer))...,
+	)
 
 	return &b
 }
@@ -189,13 +226,7 @@ func (b *Broker) getConn(ctx context.Context) (*ramqp.Connection, error) {
 
 		defer done()
 
-		c := b.cfg
-
-		c.Dial = func(network, addr string) (net.Conn, error) {
-			return b.dialer.DialContext(ctx, network, addr)
-		}
-
-		conn, err := ramqp.DialConfig(b.uri, c)
+		conn, err := b.connect(ctx)
 
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to connect to AMQP server")
@@ -207,6 +238,67 @@ func (b *Broker) getConn(ctx context.Context) (*ramqp.Connection, error) {
 	})
 
 	return conn, err
+}
+
+func parseURI(rawURI string) (ramqp.URI, error) {
+	uri, err := ramqp.ParseURI(rawURI)
+
+	var urlErr *url.Error
+
+	if errors.As(err, &urlErr) {
+		return uri, ErrInvalidURI
+	}
+
+	return uri, errors.WithStack(err)
+}
+
+// connect opens a connection to the server, in a span when ctx carries one.
+func (b *Broker) connect(ctx context.Context) (*ramqp.Connection, error) {
+	uri, err := parseURI(b.uri)
+
+	if err != nil {
+		return nil, err
+	}
+
+	if !tracing.SpanContextFromContext(ctx).IsValid() {
+		return b.dial(ctx)
+	}
+
+	ctx, span := b.tracer.Start(
+		ctx,
+		connectSpanName,
+		tracing.WithKind(record.KindClient),
+		tracing.WithAttributes(
+			record.String(attrSystem, systemName),
+			record.String(attrServerAddress, uri.Host),
+			record.Int(attrServerPort, uri.Port),
+		),
+	)
+
+	defer span.End()
+
+	conn, err := b.dial(ctx)
+
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(record.StatusError, err.Error())
+
+		return nil, err
+	}
+
+	return conn, nil
+}
+
+func (b *Broker) dial(ctx context.Context) (*ramqp.Connection, error) {
+	c := b.cfg
+
+	c.Dial = func(network, addr string) (net.Conn, error) {
+		return b.dialer.DialContext(ctx, network, addr)
+	}
+
+	conn, err := ramqp.DialConfig(b.uri, c)
+
+	return conn, errors.WithStack(err)
 }
 
 // Close closes the broker: the consumers still open first, so that their
