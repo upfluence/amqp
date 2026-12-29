@@ -3,15 +3,13 @@ package consumer
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"strings"
 
 	"github.com/upfluence/errors"
 	"github.com/upfluence/pkg/v2/iopool"
 	"github.com/upfluence/pkg/v2/pool"
 
 	"github.com/upfluence/amqp"
+	"github.com/upfluence/amqp/internal/queue"
 )
 
 // Consumer extends the amqp.Consumer interface with a QueueName method.
@@ -75,13 +73,11 @@ func buildConsumer(ctx context.Context, b amqp.Broker, opts amqp.ConsumeOptions)
 		}, nil
 	}
 
-	buf := make([]byte, 64)
+	qName, err := queue.GenerateAnonymousName()
 
-	if _, err := rand.Read(buf); err != nil {
-		return nil, errors.Wrap(err, "failed to generate random queue name")
+	if err != nil {
+		return nil, errors.WithStack(err)
 	}
-
-	qName := "consumer." + strings.ToLower(hex.EncodeToString(buf))
 
 	if err := b.DeclareQueue(
 		ctx,
