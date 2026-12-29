@@ -4,9 +4,11 @@ package amqputil
 import (
 	"github.com/upfluence/pkg/v2/envutil"
 	"github.com/upfluence/pkg/v2/peer"
+	"github.com/upfluence/tracing"
 
 	"github.com/upfluence/amqp"
 	"github.com/upfluence/amqp/backend/rabbitmq"
+	ttracing "github.com/upfluence/amqp/middleware/tracing"
 )
 
 // peerTable converts peer information to AMQP connection properties.
@@ -48,6 +50,19 @@ func WithMiddleware(f amqp.MiddlewareFactory) Option {
 // reconnect delay) that is not exposed through the higher-level Option API.
 func WithBrokerOption(opt rabbitmq.Option) Option {
 	return func(b *builder) { b.backendOpts = append(b.backendOpts, opt) }
+}
+
+// WithTracer creates a span with t for each operation, for the wait for a
+// channel and for the connection to the server, and carries the trace context
+// in the headers of the messages. opts configure the spans of the operations.
+//
+// A nil tracer or tracing.NoopTracer creates no span, but still passes on the
+// trace context found in the context of the operations.
+func WithTracer(t tracing.Tracer, opts ...ttracing.Option) Option {
+	return func(b *builder) {
+		WithMiddleware(ttracing.NewFactory(t, opts...))(b)
+		WithBrokerOption(rabbitmq.WithTracer(t))(b)
+	}
 }
 
 // builder accumulates configuration for creating a broker.

@@ -163,6 +163,45 @@ broker := amqputil.Open(
 broker.Publish(ctx, "exchange", "key", message, amqp.PublishOptions{})
 ```
 
+### Tracing
+
+`amqputil.WithTracer` creates a span for each operation with
+[`upfluence/tracing`](https://github.com/upfluence/tracing), and carries the
+trace context in the headers of the messages:
+
+```go
+broker := amqputil.Open(amqputil.WithTracer(tracer))
+```
+
+`Consumer.Next` cannot return a context, so the code processing the messages
+starts their span itself, for it to continue the trace of the publisher:
+
+```go
+import ttracing "github.com/upfluence/amqp/middleware/tracing"
+
+f := ttracing.NewFactory(tracer)
+
+delivery, err := consumer.Next(ctx)
+// ... handle the error ...
+
+pctx, end := f.StartProcess(ctx, "my-queue", delivery)
+
+err = process(pctx, delivery)
+
+end(err)
+```
+
+```
+publish my-exchange          in the publisher
+├── pool.get                 the wait for a channel
+│   └── pool.open            when a channel is created
+│       ├── limiter.allow    when a connection is opened
+│       └── amqp.connect
+└── process my-queue         in the consumer
+```
+
+The bodies and the headers of the messages are never recorded.
+
 ### Queue and Exchange Declaration
 
 ```go
